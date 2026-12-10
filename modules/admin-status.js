@@ -10,8 +10,8 @@ const GUIDO_HEALTH_URL = "https://runtime.guiruggiero.com/guido-health";
 const GATEWAY_HEALTH_URL = "https://claudecode.guiruggiero.com/health";
 const REQUEST_TIMEOUT = 8000; // 8s
 
-// On Air sign: Pico heartbeat every minute
-const PICO_HEARTBEAT_URL = "https://io.adafruit.com/api/v2/guiruggiero/feeds/pico/data/last?include=value,created_at";
+// On Air sign: the sign's own report, on every color change and every minute
+const PICO_HEARTBEAT_URL = "https://io.adafruit.com/api/v2/guiruggiero/feeds/sign/data/last?include=value,created_at";
 const HEARTBEAT_STALE_MS = 150 * 1000; // 2.5 heartbeats
 const SIGN_URL = "https://us-central1-guiruggiero.cloudfunctions.net/guiddleware/onairsign";
 const SIGN_HOLD_MINUTES = 60; // Manual yellow/red holds, instead of the Pico's 5-minute default
