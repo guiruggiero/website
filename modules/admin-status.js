@@ -11,15 +11,20 @@ const GATEWAY_HEALTH_URL = "https://claudecode.guiruggiero.com/health";
 const REQUEST_TIMEOUT = 8000; // 8s
 
 // On Air sign: the sign's own report, on every color change and every minute
-const PICO_HEARTBEAT_URL = "https://io.adafruit.com/api/v2/guiruggiero/feeds/sign/data/last?include=value,created_at";
-const HEARTBEAT_STALE_MS = 150 * 1000; // 2.5 heartbeats
+const SIGN_REPORT_URL = "https://io.adafruit.com/api/v2/guiruggiero/feeds/sign/data/last?include=value,created_at";
+const REPORT_STALE_MS = 150 * 1000; // 2.5 reports
+const SIGN_CONFIRM_TIMEOUT_MS = 20 * 1000; // Report gap (10s) plus the write's cold start
+const SIGN_POLL_MS = 2000;
 const SIGN_URL = "https://us-central1-guiruggiero.cloudfunctions.net/guiddleware/onairsign";
 const SIGN_HOLD_MINUTES = 60; // Manual yellow/red holds, instead of the Pico's 5-minute default
 const SIGN_STATES = {
     off: "Off ⚫",
     yellow: "Yellow 🟡",
     red: "Red 🔴",
+    waiting: "Waiting 🕐",
+    unknown: "Unknown ❔",
 };
+const UNKNOWN_MARK = "❔"; // For stats that can't be read
 
 // Short label next to each status dot
 const STATUS_LABELS = {
@@ -130,43 +135,85 @@ function setStat(card, name, text) {
     if (stat) stat.textContent = text;
 }
 
-// Read the Pico's latest heartbeat
-async function checkPico() {
+// Show or clear a CSS tooltip on an element (see `[data-tip]` in admin.css)
+function setTip(element, text) {
+    if (!element) return;
+    if (text) {
+        element.dataset.tip = text;
+        element.setAttribute("aria-label", text);
+        element.tabIndex = 0;
+    } else {
+        delete element.dataset.tip;
+        element.removeAttribute("aria-label");
+        element.removeAttribute("tabindex");
+    }
+}
+
+// The ⚠️ by the State label, hidden unless there's something to say
+function setStateWarning(card, text) {
+    const warning = card?.querySelector("[data-state-warning]");
+    if (!warning) return;
+    warning.hidden = !text;
+    setTip(warning, text);
+}
+
+// Read the sign's latest report from the public feed
+async function fetchSignReport() {
+    const response = await fetch(SIGN_REPORT_URL, {signal: AbortSignal.timeout(REQUEST_TIMEOUT)});
+
+    // Adafruit IO reachable, but not happy
+    if (!response.ok) throw Object.assign(new Error(`Adafruit IO responded with HTTP ${response.status}`), {readable: true});
+
+    // The feed value is itself a JSON string: {state, uptime_s, mem_used, mem_free}
+    const {value, created_at: createdAt} = await response.json();
+    const report = JSON.parse(value);
+    const ageSeconds = Math.max(0, Math.round((Date.now() - new Date(createdAt).getTime()) / 1000));
+
+    return {...report, ageSeconds};
+}
+
+// Paint the card from a report; a stale one leaves the state unknown
+function showSignReport(card, report) {
+    const isUp = report.ageSeconds * 1000 <= REPORT_STALE_MS;
+    setCardStatus("card-onairsign", isUp ? "up" : "down");
+    setTip(card.querySelector(".status-pill"), isUp ? null : `No report for ${formatDuration(report.ageSeconds)}`);
+
+    setStat(card, "heartbeat", `${formatDuration(report.ageSeconds)} ago`);
+    setStat(card, "state", isUp ? SIGN_STATES[report.state] ?? report.state : SIGN_STATES.unknown);
+
+    // Shown even when down - the last report helps explain what happened
+    setStat(card, "uptime", formatDuration(report.uptime_s));
+    const {mem_used: memUsed, mem_free: memFree} = report;
+    setStat(card, "memory", memUsed === undefined ? "-" : `${Math.round(memUsed / 1024)} KB (${Math.round(100 * memUsed / (memUsed + memFree))}%)`);
+}
+
+// Report unreadable: everything unknown, the reason in the pill's tooltip
+function showSignError(card, error) {
+    let reason = "Adafruit IO unreachable";
+    if (error.name === "TimeoutError") reason = "Adafruit IO didn't respond, timed out";
+    else if (error instanceof SyntaxError) reason = "Bad payload";
+    else if (error.readable) reason = error.message;
+
+    setCardStatus("card-onairsign", "down");
+    setTip(card.querySelector(".status-pill"), reason);
+    ["heartbeat", "state", "uptime", "memory"].forEach((name) => setStat(card, name, UNKNOWN_MARK));
+}
+
+// Read the sign's latest report
+async function checkSign() {
     const cardID = "card-onairsign";
     const card = document.getElementById(cardID);
     setCardStatus(cardID, "checking");
-    setStat(card, "heartbeat", "Checking...");
+    setTip(card.querySelector(".status-pill"), null);
+    setStateWarning(card, null);
+    ["heartbeat", "state", "uptime", "memory"].forEach((name) => setStat(card, name, "-"));
 
     try {
-        const response = await fetch(PICO_HEARTBEAT_URL, {signal: AbortSignal.timeout(REQUEST_TIMEOUT)});
-
-        // Adafruit IO reachable, but not happy
-        if (!response.ok) {
-            setCardStatus(cardID, "down");
-            setStat(card, "heartbeat", `Adafruit IO responded with HTTP ${response.status}`);
-            return;
-        }
-
-        // The feed value is itself a JSON string: {state, uptime_s, mem_used, mem_free}
-        const {value, created_at: createdAt} = await response.json();
-        const heartbeat = JSON.parse(value);
-
-        const ageSeconds = Math.max(0, Math.round((Date.now() - new Date(createdAt).getTime()) / 1000));
-        setCardStatus(cardID, ageSeconds * 1000 <= HEARTBEAT_STALE_MS ? "up" : "down");
-        setStat(card, "heartbeat", `${formatDuration(ageSeconds)} ago`);
-
-        // Shown even when down - the last report helps explain what happened
-        setStat(card, "state", SIGN_STATES[heartbeat.state] ?? heartbeat.state);
-        setStat(card, "uptime", formatDuration(heartbeat.uptime_s));
-        const {mem_used: memUsed, mem_free: memFree} = heartbeat;
-        setStat(card, "memory", memUsed === undefined ? "-" : `${Math.round(memUsed / 1024)} KB (${Math.round(100 * memUsed / (memUsed + memFree))}%)`);
+        showSignReport(card, await fetchSignReport());
 
     } catch (error) {
         // Down or unreachable is expected, not an error
-        setCardStatus(cardID, "down");
-        if (error.name === "TimeoutError") setStat(card, "heartbeat", "Adafruit IO didn't respond, timed out");
-        else if (error instanceof SyntaxError) setStat(card, "heartbeat", "Bad payload");
-        else setStat(card, "heartbeat", "Adafruit IO unreachable");
+        showSignError(card, error);
     }
 }
 
@@ -179,7 +226,7 @@ async function refreshAll() {
         await Promise.all([
             checkService("card-guido", GUIDO_HEALTH_URL),
             checkService("card-gateway", GATEWAY_HEALTH_URL),
-            checkPico(),
+            checkSign(),
         ]);
 
         // Timestamp so a stale dashboard is obvious
@@ -190,16 +237,45 @@ async function refreshAll() {
     }
 }
 
-// Set the sign's color through Guiddleware, showing it right away
+// Poll the sign's report until it shows the color; false on timeout
+async function waitForSign(card, state) {
+    const deadline = Date.now() + SIGN_CONFIRM_TIMEOUT_MS;
+    let lastReport = null;
+
+    while (Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, SIGN_POLL_MS));
+
+        try {
+            lastReport = await fetchSignReport();
+        } catch {
+            continue; // Keep trying until the deadline
+        }
+
+        // Only a fresh report counts
+        if (lastReport.state === state && lastReport.ageSeconds * 1000 <= REPORT_STALE_MS) {
+            showSignReport(card, lastReport);
+            return true;
+        }
+    }
+
+    // No confirmation: show what the sign last reported, if anything
+    if (lastReport) showSignReport(card, lastReport);
+    return false;
+}
+
+// Set the sign's color; the card shows it once the sign reports it
 async function setSign(state) {
     const card = document.getElementById("card-onairsign");
     const buttons = card.querySelectorAll("[data-sign-state]");
-    const controlsStatus = card.querySelector("[data-controls-status]");
+    const pressed = card.querySelector(`[data-sign-state="${state}"]`);
+    const pressedLabel = pressed.textContent;
     const previousState = card.querySelector("[data-stat=\"state\"]").textContent;
 
     buttons.forEach((button) => button.disabled = true);
-    controlsStatus.textContent = "";
-    setStat(card, "state", SIGN_STATES[state]);
+    pressed.classList.add("pressed");
+    pressed.textContent = `${pressedLabel}…`;
+    setStateWarning(card, null);
+    setStat(card, "state", SIGN_STATES.waiting);
 
     try {
         const idToken = await auth.currentUser.getIdToken();
@@ -215,10 +291,12 @@ async function setSign(state) {
 
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
 
+        if (!await waitForSign(card, state)) setStateWarning(card, "Sign didn't confirm");
+
     } catch (error) {
         // Put back what was shown before
         setStat(card, "state", previousState);
-        controlsStatus.textContent = `Couldn't set the sign (${error.message})`;
+        setStateWarning(card, `Couldn't set the sign (${error.message})`);
 
         // Capture error with context
         Sentry.captureException(error, {contexts: {signControl: {
@@ -228,6 +306,8 @@ async function setSign(state) {
 
     } finally {
         buttons.forEach((button) => button.disabled = false);
+        pressed.classList.remove("pressed");
+        pressed.textContent = pressedLabel;
     }
 }
 
